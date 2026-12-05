@@ -103,6 +103,7 @@ def evaluate_rollout(
     s_pred_np = scaler.inverse_transform(s_pred.cpu().numpy())
     s_true_np = scaler.inverse_transform(s_true.cpu().numpy())
     s_rollout_np = scaler.inverse_transform(s_rollout.cpu().numpy())
+    true_traj = scaler.inverse_transform(states.astype(np.float32))  # full true trajectory, aligned by year
 
     # Per-field RMSE (one-step)
     rmse_per_field = {}
@@ -117,6 +118,8 @@ def evaluate_rollout(
         "s_pred": s_pred_np,
         "s_true": s_true_np,
         "s_rollout": s_rollout_np,
+        "true_traj": true_traj,             # true states at years all_times_years[i]
+        "all_times_years": times / 365.25,  # year of every state in true_traj
         "rmse_per_field": rmse_per_field,
         "pred_times_years": pred_times_years,  # Years for each prediction timestep
         "rollout_times_years": np.concatenate([[times[0] / 365.25], pred_times_years[:rollout_steps]]),  # Includes initial state
@@ -196,9 +199,9 @@ def plot_predictions(results: dict, out_dir: Path, run_name: str):
 
 
 def plot_rollout_comparison(results: dict, out_dir: Path, run_name: str):
-    """Plot autoregressive rollout — clear True vs Rollout progression with years."""
+    """Plot autoregressive rollout — True vs Rollout at the SAME simulation years."""
     s_rollout = results["s_rollout"]
-    s_true = results["s_true"]
+    true_traj = results["true_traj"]  # aligned by year: true_traj[t] is the state at year t
     rollout_times = results.get("rollout_times_years", np.arange(len(s_rollout)))  # fallback to indices
     rollout_len = min(len(s_rollout), 6)  # Show first 6 steps
     n_fields = len(FIELD_NAMES)
@@ -209,7 +212,7 @@ def plot_rollout_comparison(results: dict, out_dir: Path, run_name: str):
     field_vmin = []
     field_vmax = []
     for c in range(n_fields):
-        all_true = s_true[:rollout_len, c, layer_idx]
+        all_true = true_traj[:rollout_len, c, layer_idx]
         all_rollout = s_rollout[:rollout_len, c, layer_idx]
         field_vmin.append(min(all_true.min(), all_rollout.min()))
         field_vmax.append(max(all_true.max(), all_rollout.max()))
@@ -226,9 +229,9 @@ def plot_rollout_comparison(results: dict, out_dir: Path, run_name: str):
             # Time label in years
             time_label = f"Year {rollout_times[t]:.0f}" if t < len(rollout_times) else f"t={t}"
 
-            # TRUE row
+            # TRUE row — true state at the SAME year as the rollout step
             ax_true = fig.add_subplot(gs[c*2, t])
-            im = ax_true.imshow(s_true[t, c, layer_idx], vmin=vmin, vmax=vmax, cmap="viridis")
+            im = ax_true.imshow(true_traj[t, c, layer_idx], vmin=vmin, vmax=vmax, cmap="viridis")
             ax_true.axis("off")
             if c == 0:
                 ax_true.set_title(time_label, fontsize=9, pad=3)
@@ -304,37 +307,83 @@ def plot_latent_space(model: WorldModel, run_dir: Path, scaler: FieldScaler, dev
     plt.close()
 
 
+def compute_metrics(results: dict) -> dict:
+    """Per-field academic metrics over all one-step predictions.
+
+    Returns dict: field -> {RMSE, MAE, R2, NRMSE, RelL2}
+    """
+    s_pred = results["s_pred"]
+    s_true = results["s_true"]
+
+    metrics = {}
+    for c, name in enumerate(FIELD_NAMES):
+        pred = s_pred[:, c].ravel()
+        true = s_true[:, c].ravel()
+        err = pred - true
+
+        rmse = np.sqrt(np.mean(err ** 2))
+        mae = np.mean(np.abs(err))
+
+        ss_res = np.sum(err ** 2)
+        ss_tot = np.sum((true - true.mean()) ** 2)
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+
+        value_range = true.max() - true.min()
+        nrmse = rmse / value_range if value_range > 0 else float("nan")
+
+        rel_l2 = np.linalg.norm(err) / np.linalg.norm(true) if np.linalg.norm(true) > 0 else float("nan")
+
+        metrics[name] = {"RMSE": rmse, "MAE": mae, "R2": r2, "NRMSE": nrmse, "RelL2": rel_l2}
+
+    return metrics
+
+
 def plot_error_metrics(results: dict, out_dir: Path, run_name: str):
-    """Plot per-field RMSE."""
-    rmse = results["rmse_per_field"]
+    """Prediction error metrics — RMSE, MAE, NRMSE, R² per field (2x2 panels)."""
+    metrics = compute_metrics(results)
 
-    plt.figure(figsize=(8, 5))
-    fields = list(rmse.keys())
-    values = list(rmse.values())
-    bars = plt.bar(fields, values, color="steelblue", edgecolor="black")
-    plt.ylabel("RMSE (physical units)")
-    plt.title(f"One-Step Prediction RMSE per Field — {run_name}")
-    plt.xticks(rotation=45)
+    panels = [
+        ("RMSE",  "RMSE (physical units)",        "RMSE"),
+        ("MAE",   "MAE (physical units)",         "MAE"),
+        ("NRMSE", "NRMSE  (RMSE / field range)",  "NRMSE (normalized)"),
+        ("R2",    "R\u00b2  (variance explained)", "R\u00b2 (higher is better)"),
+    ]
 
-    # Add value labels on bars
-    for bar, val in zip(bars, values):
-        plt.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.01*max(values),
-                 f"{val:.2f}", ha="center", va="bottom")
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8), constrained_layout=True)
 
-    plt.tight_layout()
-    plt.savefig(out_dir / f"rmse_{run_name}.png", dpi=150, bbox_inches="tight")
+    for ax, (key, ylabel, title) in zip(axes.ravel(), panels):
+        vals = [metrics[name][key] for name in FIELD_NAMES]
+        bars = ax.bar(FIELD_NAMES, vals, color="steelblue", edgecolor="black")
+        ax.set_ylabel(ylabel, fontsize=10)
+        ax.set_title(title, fontsize=11, pad=6)
+        ax.grid(True, axis="y", alpha=0.3)
+        ax.tick_params(axis="x", rotation=30, labelsize=9)
+
+        # Value labels on bars
+        span = max(vals) - min([v for v in vals if np.isfinite(v)] or [0])
+        for bar, v in zip(bars, vals):
+            if not np.isfinite(v):
+                continue
+            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.02 * span,
+                    f"{v:.3g}", ha="center", va="bottom", fontsize=8)
+
+    fig.suptitle(f"Prediction Error Metrics (one-step, full trajectory) — {run_name}",
+                 fontsize=13, fontweight="bold", y=0.99)
+
+    plt.savefig(out_dir / f"metrics_{run_name}.png", dpi=150, bbox_inches="tight")
     plt.close()
 
 
 def plot_time_series(results: dict, out_dir: Path, run_name: str):
     """Plot time evolution of spatial averages for True vs Rollout with years."""
     s_rollout = results["s_rollout"]
-    s_true = results["s_true"]
+    true_traj = results["true_traj"]  # aligned by year
     rollout_times = results.get("rollout_times_years", np.arange(len(s_rollout)))
     n_fields = len(FIELD_NAMES)
     rollout_len = min(len(s_rollout), 10)
 
-    true_means = s_true[:rollout_len].mean(axis=(2, 3, 4))
+    # Both lines sampled at the SAME years (t0 ... t_rollout_len-1)
+    true_means = true_traj[:rollout_len].mean(axis=(2, 3, 4))
     rollout_means = s_rollout[:rollout_len].mean(axis=(2, 3, 4))
 
     fig, axes = plt.subplots(n_fields, 1, figsize=(8, 1.8 * n_fields), sharex=True,
@@ -366,7 +415,7 @@ def plot_time_series(results: dict, out_dir: Path, run_name: str):
 def plot_total_mass_evolution(results: dict, out_dir: Path, run_name: str):
     """Plot total mineral mass evolution (sum over all cells) with years."""
     s_rollout = results["s_rollout"]
-    s_true = results["s_true"]
+    true_traj = results["true_traj"]  # aligned by year
     rollout_times = results.get("rollout_times_years", np.arange(len(s_rollout)))
     rollout_len = min(len(s_rollout), 10)
 
@@ -379,7 +428,7 @@ def plot_total_mass_evolution(results: dict, out_dir: Path, run_name: str):
 
     for idx, (name, c) in enumerate(zip(mineral_names, mineral_indices)):
         ax = axes[idx]
-        true_mass = s_true[:rollout_len, c].sum(axis=(1, 2, 3))
+        true_mass = true_traj[:rollout_len, c].sum(axis=(1, 2, 3))
         rollout_mass = s_rollout[:rollout_len, c].sum(axis=(1, 2, 3))
 
         ax.plot(time_years, true_mass, 'o-', label='CMG True', color='black',
@@ -443,9 +492,13 @@ def main():
         print("  Latent space plot already exists, skipping")
 
     # Print summary
-    print("\n=== Evaluation Summary ===")
-    for field, rmse in results["rmse_per_field"].items():
-        print(f"  {field:12s}: RMSE = {rmse:.4f}")
+    metrics = compute_metrics(results)
+    print("\n=== Evaluation Summary (one-step, full trajectory) ===")
+    print(f"  {'Field':12s} {'RMSE':>12s} {'MAE':>12s} {'NRMSE':>9s} {'R2':>9s} {'RelL2':>9s}")
+    for name in FIELD_NAMES:
+        m = metrics[name]
+        print(f"  {name:12s} {m['RMSE']:>12.4g} {m['MAE']:>12.4g} "
+              f"{m['NRMSE']:>9.4f} {m['R2']:>9.4f} {m['RelL2']:>9.4f}")
 
     print(f"\nFigures saved to {out_dir}")
     return 0

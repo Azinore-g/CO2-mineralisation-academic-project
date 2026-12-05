@@ -94,7 +94,7 @@ python scripts/evaluate_model.py --ckpt runs/worldmodel/checkpoints/geochem.pt -
 #   predictions_g000.png   - One-step predictions vs ground truth
 #   rollout_g000.png       - 10-step autoregressive rollout
 #   latent_space_pca.png   - Latent space colored by injection rate
-#   rmse_g000.png          - Per-field RMSE
+#   metrics_g000.png       - RMSE, MAE, NRMSE, R² per field
 ```
 
 ### Run Tests
