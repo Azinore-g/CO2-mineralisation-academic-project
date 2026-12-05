@@ -163,7 +163,7 @@ If you use this work, please cite:
 ```
 @misc{cmg_world_model_2026,
   title={World Model Surrogate for CMG GEM Geochemical Simulations},
-  author={Godfred Azinore},
+  authors={GROUP MEMBERS},
   year={2026},
   institution={UMaT}
 }
