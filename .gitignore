@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Large generated data & outputs (regenerable from pipelines)
+runs/
+figures/
+models/*_run/
+models/train_cmg_models/
+
+# CMG binaries / outputs
+*.sr3
+*.rst
+*.out
+*.irf
+*.prt
+*.restart
+
+# OS
+.DS_Store
+Thumbs.db

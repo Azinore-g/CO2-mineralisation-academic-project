@@ -1,0 +1,21 @@
+# Core dependencies
+torch==2.15.0
+numpy==2.4.6
+h5py==3.14.0
+
+# Data & config
+pyyaml==6.0.2
+
+# Evaluation & viz
+matplotlib==3.10.9
+scikit-learn==1.9.1
+scipy==1.17.1
+tqdm==4.68.4
+
+# Testing
+pytest==9.0.3
+pytest-asyncio==1.4.0
+
+# Dev tools (optional)
+ruff==0.11.0
+mypy==1.16.1
