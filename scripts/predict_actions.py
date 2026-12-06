@@ -37,10 +37,10 @@ from worldmodel import (
     WM_CONFIG,
 )
 from worldmodel.data.loader import ACTION_LO, ACTION_HI, norm_action, subsample
-from evaluate_model import compute_metrics, print_metrics_table
+from evaluate_model import clip_physical, compute_metrics, print_metrics_table
 
 FIELD_NAMES = ["PRES", "SG", "Calcite", "Kaolinite", "Anorthite"]
-FIELD_UNITS = ["kPa", "fraction", "kg/m3", "kg/m3", "kg/m3"]
+FIELD_UNITS = ["kPa", "fraction", "mol", "mol", "mol"]
 MINERAL_NAMES = ["Calcite", "Kaolinite", "Anorthite"]
 MINERAL_INDICES = [2, 3, 4]
 LAYER_IDX = 2  # middle layer of the 4-layer grid, used for 2D slices
@@ -239,7 +239,10 @@ def predict_trajectory(
         for step in range(len(dts)):
             dt = torch.tensor([[float(dts[step])]], dtype=torch.float32, device=device)
             s_next, _, _ = model(s, a_t, dt)
-            states.append(scaler.inverse_transform(s_next.cpu().numpy())[0])
+            phys = scaler.inverse_transform(s_next.cpu().numpy())[0]
+            # Clip SG in the returned trajectory only; feed the raw state back
+            # so the autoregressive dynamics stay exactly as trained.
+            states.append(clip_physical(phys).astype(np.float64))
             s = s_next
 
     return np.stack(states)
@@ -314,7 +317,7 @@ def plot_prediction_timeseries(states: np.ndarray, times_years: np.ndarray,
         ax = axes[c]
         ax.plot(years, means[:, c], "o-", color="#d62728", linewidth=1.6,
                 markersize=4, label="World Model (free rollout)")
-        ax.set_ylabel(f"{field} (avg)", fontsize=9)
+        ax.set_ylabel(f"{field} mean ({FIELD_UNITS[c]})", fontsize=9)
         ax.set_title(f"{field}: Spatial Average", fontsize=10, pad=5)
         ax.grid(True, alpha=0.3, which="both")
         ax.tick_params(labelsize=8)
@@ -331,25 +334,29 @@ def plot_prediction_timeseries(states: np.ndarray, times_years: np.ndarray,
 
 def plot_prediction_mass(states: np.ndarray, times_years: np.ndarray,
                          action: np.ndarray, out_dir: Path, name: str):
-    """Total mineral mass in the domain across the full horizon."""
+    """Cumulative mineral precipitation/dissolution over the full horizon."""
     mask = times_years > 0
     years = times_years[mask]
-    masses = states.sum(axis=(2, 3, 4))[mask]
+    changes = states.sum(axis=(2, 3, 4))[mask]
 
-    fig, axes = plt.subplots(3, 1, figsize=(9, 6.5), sharex=True,
+    fig, axes = plt.subplots(3, 1, figsize=(9, 7), sharex=True,
                              constrained_layout=True)
     for ax, field, c in zip(axes, MINERAL_NAMES, MINERAL_INDICES):
-        ax.plot(years, masses[:, c], "o-", color="#d62728", linewidth=1.6,
+        ax.plot(years, changes[:, c], "o-", color="#d62728", linewidth=1.6,
                 markersize=4, label="World Model (free rollout)")
-        ax.set_ylabel(f"Total {field} Mass", fontsize=9)
-        ax.set_title(f"{field}: Total Mineral Mass in Domain", fontsize=10, pad=5)
+        ax.axhline(0.0, color="grey", linewidth=0.8)
+        ax.set_ylabel(f"{field} change (mol)", fontsize=9)
+        ax.set_title(f"{field}: precipitation (+) / dissolution (-)",
+                     fontsize=10, pad=5)
         ax.grid(True, alpha=0.3, which="both")
         ax.tick_params(labelsize=8)
+        ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
         ax.legend(fontsize=8, loc="best")
 
     axes[-1].set_xlabel("Simulation Time (years, log scale)", fontsize=10)
     axes[-1].set_xscale("log")
-    fig.suptitle(f"Predicted Mineral Mass (CO2 Trapping) — Full Horizon  |  {action_label(action)}",
+    fig.suptitle(f"Predicted Cumulative Mineral Precipitation/Dissolution — "
+                 f"Full Horizon  |  {action_label(action)}",
                  fontsize=11, fontweight="bold")
     plt.savefig(out_dir / f"prediction_mass_{name}.png", dpi=130,
                 bbox_inches="tight")
@@ -373,7 +380,7 @@ def plot_comparison_timeseries(pred: np.ndarray, true: np.ndarray,
                 markersize=4, label="CMG (true)")
         ax.plot(years, pred_means[:, c], "s--", color="#d62728", linewidth=1.5,
                 markersize=4, label="World Model (free rollout)")
-        ax.set_ylabel(f"{field} (avg)", fontsize=9)
+        ax.set_ylabel(f"{field} mean ({FIELD_UNITS[c]})", fontsize=9)
         ax.set_title(f"{field}: Spatial Average", fontsize=10, pad=5)
         ax.grid(True, alpha=0.3, which="both")
         ax.tick_params(labelsize=8)
@@ -390,28 +397,31 @@ def plot_comparison_timeseries(pred: np.ndarray, true: np.ndarray,
 
 def plot_comparison_mass(pred: np.ndarray, true: np.ndarray,
                          times_years: np.ndarray, tag: str, out_dir: Path):
-    """CMG vs free rollout total mineral mass across the full horizon."""
+    """CMG vs free rollout cumulative mineral change across the full horizon."""
     mask = times_years > 0
     years = times_years[mask]
-    pred_mass = pred.sum(axis=(2, 3, 4))[mask]
-    true_mass = true.sum(axis=(2, 3, 4))[mask]
+    pred_change = pred.sum(axis=(2, 3, 4))[mask]
+    true_change = true.sum(axis=(2, 3, 4))[mask]
 
-    fig, axes = plt.subplots(3, 1, figsize=(9, 6.5), sharex=True,
+    fig, axes = plt.subplots(3, 1, figsize=(9, 7), sharex=True,
                              constrained_layout=True)
     for ax, field, c in zip(axes, MINERAL_NAMES, MINERAL_INDICES):
-        ax.plot(years, true_mass[:, c], "o-", color="black", linewidth=1.5,
+        ax.plot(years, true_change[:, c], "o-", color="black", linewidth=1.5,
                 markersize=4, label="CMG (true)")
-        ax.plot(years, pred_mass[:, c], "s--", color="#d62728", linewidth=1.5,
+        ax.plot(years, pred_change[:, c], "s--", color="#d62728", linewidth=1.5,
                 markersize=4, label="World Model (free rollout)")
-        ax.set_ylabel(f"Total {field} Mass", fontsize=9)
-        ax.set_title(f"{field}: Total Mineral Mass in Domain", fontsize=10, pad=5)
+        ax.axhline(0.0, color="grey", linewidth=0.8)
+        ax.set_ylabel(f"{field} change (mol)", fontsize=9)
+        ax.set_title(f"{field}: precipitation (+) / dissolution (-)",
+                     fontsize=10, pad=5)
         ax.grid(True, alpha=0.3, which="both")
         ax.tick_params(labelsize=8)
+        ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
         ax.legend(fontsize=8, loc="best")
 
     axes[-1].set_xlabel("Simulation Time (years, log scale)", fontsize=10)
     axes[-1].set_xscale("log")
-    fig.suptitle(f"Free Rollout vs CMG — Mineral Mass — {tag}",
+    fig.suptitle(f"Free Rollout vs CMG — Cumulative Mineral Change — {tag}",
                  fontsize=11, fontweight="bold")
     plt.savefig(out_dir / f"comparison_mass_{tag}.png", dpi=130,
                 bbox_inches="tight")
@@ -457,32 +467,35 @@ def plot_comparison_snapshots(pred: np.ndarray, true: np.ndarray,
 
 def plot_batch_mass(trajectories: list[tuple[str, np.ndarray]],
                     times_years: np.ndarray, out_dir: Path, tag: str):
-    """Total mineral mass for every action in a batch (one line per action)."""
+    """Cumulative mineral change for every action in a batch (one line per action)."""
     mask = times_years > 0
     years = times_years[mask]
     cmap = plt.get_cmap("tab10" if len(trajectories) <= 10 else "tab20")
 
-    fig, axes = plt.subplots(3, 1, figsize=(10, 7), sharex=True,
+    fig, axes = plt.subplots(3, 1, figsize=(10, 7.5), sharex=True,
                              constrained_layout=True)
     for i, (label, states) in enumerate(trajectories):
         color = cmap(i % cmap.N)
-        mass = states.sum(axis=(2, 3, 4))[mask]
+        change = states.sum(axis=(2, 3, 4))[mask]
         for ax, c in zip(axes, MINERAL_INDICES):
-            ax.plot(years, mass[:, c], "o-", color=color, linewidth=1.2,
+            ax.plot(years, change[:, c], "o-", color=color, linewidth=1.2,
                     markersize=3, label=label)
 
     for ax, field in zip(axes, MINERAL_NAMES):
-        ax.set_ylabel(f"Total {field} Mass", fontsize=9)
-        ax.set_title(f"{field}: Total Mineral Mass in Domain", fontsize=10, pad=5)
+        ax.axhline(0.0, color="grey", linewidth=0.8)
+        ax.set_ylabel(f"{field} change (mol)", fontsize=9)
+        ax.set_title(f"{field}: precipitation (+) / dissolution (-)",
+                     fontsize=10, pad=5)
         ax.grid(True, alpha=0.3, which="both")
         ax.tick_params(labelsize=8)
+        ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
 
     axes[-1].set_xlabel("Simulation Time (years, log scale)", fontsize=10)
     axes[-1].set_xscale("log")
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="center left", bbox_to_anchor=(1.0, 0.5),
                fontsize=8, title="Action")
-    fig.suptitle(f"Batch Predictions — Mineral Mass (CO2 Trapping) — {tag}",
+    fig.suptitle(f"Batch Predictions — Cumulative Mineral Change — {tag}",
                  fontsize=11, fontweight="bold")
     plt.savefig(out_dir / f"batch_mass_{tag}.png", dpi=130, bbox_inches="tight")
     plt.close()
@@ -512,7 +525,7 @@ def print_drift_table(pred: np.ndarray, true: np.ndarray,
 
 
 def run_batch(args: argparse.Namespace) -> int:
-    """Predict every action in a CSV, save each trajectory, plot one mass figure."""
+    """Predict every action in a CSV, save each trajectory, plot one mineral-change figure."""
     csv_path = Path(args.actions_csv)
     if not csv_path.exists():
         print(f"Actions CSV not found: {csv_path}")
@@ -596,7 +609,7 @@ def run_batch(args: argparse.Namespace) -> int:
     print(f"\n{len(entries)} trajectories saved to {save_dir} in {elapsed:.1f}s")
     print(f"Batch figure saved: {out_dir / f'batch_mass_{tag}.png'}")
 
-    print("\n=== Batch summary (total mass at final year) ===")
+    print("\n=== Batch summary (cumulative mineral change at final year, mol) ===")
     print(f"  {'Name':34s} {'STG':>10s} {'BHP':>9s} {'Shut-in':>8s} "
           f"{'Calcite':>12s} {'Kaolinite':>12s} {'Anorthite':>12s}")
     for name, action, totals in summary:

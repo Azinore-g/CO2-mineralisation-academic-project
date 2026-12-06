@@ -25,6 +25,24 @@ from worldmodel import (
 )
 
 FIELD_NAMES = ["PRES", "SG", "Calcite", "Kaolinite", "Anorthite"]
+# CMG GEM writes minerals as cumulative moles per cell relative to the initial
+# mineral inventory: positive = precipitation, negative = dissolution.
+FIELD_UNITS = ["kPa", "fraction", "mol", "mol", "mol"]
+LAYER_IDX = 2  # middle layer of the 4-layer grid, used for 2D slices
+
+
+def clip_physical(states: np.ndarray) -> np.ndarray:
+    """Apply the known physical bound on gas saturation.
+
+    The network output is unconstrained, so it can produce small negative
+    saturations (typically |SG| < 0.01). Gas saturation is bounded to [0, 1]
+    by definition; clipping removes a non-physical artefact. All other fields
+    are left exactly as the model produced them (minerals are signed changes
+    and pressure is strictly positive).
+    """
+    clipped = np.array(states, copy=True)
+    clipped[..., 1, :, :, :] = np.clip(clipped[..., 1, :, :, :], 0.0, 1.0)
+    return clipped
 
 
 def load_model(ckpt_path: Path, device: torch.device) -> tuple[WorldModel, FieldScaler]:
@@ -91,19 +109,30 @@ def evaluate_rollout(
         # One-step prediction
         s_pred, _, _ = model(s_t, a_t, dt)
 
-        # Autoregressive rollout
+        # Autoregressive rollout. Gas saturation is clipped in the saved output
+        # only; the model's raw state is fed back so the dynamics are unchanged.
         rollout_steps = min(10, len(s_t))
-        s_rollout = [s_t[0:1]]
+        rollout_states = [states[0].astype(np.float32)]
+        s_roll = s_t[0:1]
         for i in range(rollout_steps):
-            s_next, _, _ = model(s_rollout[-1], a_t[i:i+1], dt[i:i+1])
-            s_rollout.append(s_next)
-        s_rollout = torch.cat(s_rollout, dim=0)
+            s_next, _, _ = model(s_roll, a_t[i:i+1], dt[i:i+1])
+            phys = scaler.inverse_transform(s_next.cpu().numpy())[0]
+            rollout_states.append(
+                clip_physical(phys).astype(np.float32)
+            )
+            s_roll = s_next
 
     # Denormalize for interpretation
-    s_pred_np = scaler.inverse_transform(s_pred.cpu().numpy())
+    s_pred_np = clip_physical(scaler.inverse_transform(s_pred.cpu().numpy()))
     s_true_np = scaler.inverse_transform(s_true.cpu().numpy())
-    s_rollout_np = scaler.inverse_transform(s_rollout.cpu().numpy())
-    true_traj = scaler.inverse_transform(states.astype(np.float32))  # full true trajectory, aligned by year
+    s_rollout_np = np.stack(rollout_states)
+    true_traj = states.astype(np.float32)  # raw CMG states (already physical units)
+    # Truth at the same subsampled report times as the rollout. Using the raw
+    # array directly would misalign the panels whenever subsample() skips a
+    # report time (e.g. Year 3, 30, 250, 1500).
+    s_rollout_true = np.concatenate(
+        [states[0:1].astype(np.float32), s_true_np[:rollout_steps]], axis=0
+    )
 
     # Per-field RMSE (one-step)
     rmse_per_field = {}
@@ -118,6 +147,7 @@ def evaluate_rollout(
         "s_pred": s_pred_np,
         "s_true": s_true_np,
         "s_rollout": s_rollout_np,
+        "s_rollout_true": s_rollout_true,   # truth aligned with s_rollout
         "true_traj": true_traj,             # true states at years all_times_years[i]
         "all_times_years": times / 365.25,  # year of every state in true_traj
         "rmse_per_field": rmse_per_field,
@@ -127,146 +157,133 @@ def evaluate_rollout(
 
 
 def plot_predictions(results: dict, out_dir: Path, run_name: str):
-    """Plot one-step predictions — clear True vs Pred vs Error layout with years."""
+    """Teacher-forced one-step predictions vs CMG at the first and final years."""
     s_pred = results["s_pred"]
     s_true = results["s_true"]
-    pred_times = results.get("pred_times_years", np.arange(len(s_true)))  # fallback to indices
+    pred_times = results.get("pred_times_years", np.arange(len(s_true)))
+    years = [pred_times[0], pred_times[-1]]
+    idx = [int(np.argmin(np.abs(pred_times - y))) for y in years]
     n_fields = len(FIELD_NAMES)
+    metrics = compute_metrics(results)
 
-    layer_idx = 2  # middle layer of 4
-    t_indices = [0, min(len(s_true) // 2, len(s_true) - 1)]
-
-    # Smaller figure
-    fig = plt.figure(figsize=(14, 14))
-    gs = fig.add_gridspec(n_fields * 2, 3, hspace=0.12, wspace=0.04,
-                          left=0.07, right=0.93, top=0.94, bottom=0.03)
+    fig = plt.figure(figsize=(13, 10), constrained_layout=True)
+    gs = fig.add_gridspec(n_fields, 6, width_ratios=[1, 1, 0.045, 1, 1, 0.045])
 
     for c, name in enumerate(FIELD_NAMES):
-        for row_idx, t in enumerate(t_indices):
-            global_row = c * 2 + row_idx
-            vmin = min(s_true[t, c].min(), s_pred[t, c].min())
-            vmax = max(s_true[t, c].max(), s_pred[t, c].max())
+        for pair, t in enumerate(idx):
+            col = pair * 3
+            # Scale each row to the slice actually shown, so colours are readable.
+            true_slice = s_true[t, c, LAYER_IDX]
+            pred_slice = s_pred[t, c, LAYER_IDX]
+            vmin = float(min(true_slice.min(), pred_slice.min()))
+            vmax = float(max(true_slice.max(), pred_slice.max()))
+            if vmax <= vmin:
+                vmax = vmin + 1e-12
 
-            # Time label in years
-            time_label = f"Year {pred_times[t]:.0f}" if t < len(pred_times) else f"t={t}"
+            ax_true = fig.add_subplot(gs[c, col])
+            ax_true.imshow(true_slice, vmin=vmin, vmax=vmax, cmap="viridis")
+            ax_true.set_xticks([])
+            ax_true.set_yticks([])
+            if c == 0:
+                ax_true.set_title(f"CMG — Year {pred_times[t]:.0f}",
+                                  fontsize=10, pad=6)
+            if pair == 0:
+                m = metrics[name]
+                row_label = (f"{name}\nRMSE {_format_value(m['RMSE'])} "
+                             f"{FIELD_UNITS[c]}\nRelL2 {100 * m['RelL2']:.1f}%")
+                ax_true.set_ylabel(row_label, fontsize=8, fontweight="bold",
+                                   labelpad=14, rotation=0, ha="right",
+                                   va="center")
 
-            # TRUE
-            ax_true = fig.add_subplot(gs[global_row, 0])
-            im_true = ax_true.imshow(s_true[t, c, layer_idx], vmin=vmin, vmax=vmax, cmap="viridis")
-            ax_true.axis("off")
-            if row_idx == 0:
-                ax_true.set_title("TRUE (CMG)", fontsize=10, pad=4, fontweight='bold')
-            ax_true.text(-0.08, 0.5, time_label, transform=ax_true.transAxes,
-                        fontsize=9, ha='right', va='center', rotation=90)
+            ax_pred = fig.add_subplot(gs[c, col + 1])
+            im = ax_pred.imshow(pred_slice, vmin=vmin, vmax=vmax,
+                                cmap="viridis")
+            ax_pred.set_xticks([])
+            ax_pred.set_yticks([])
+            if c == 0:
+                ax_pred.set_title(f"Model — Year {pred_times[t]:.0f}",
+                                  fontsize=10, pad=6)
 
-            # PREDICTED
-            ax_pred = fig.add_subplot(gs[global_row, 1])
-            im_pred = ax_pred.imshow(s_pred[t, c, layer_idx], vmin=vmin, vmax=vmax, cmap="viridis")
-            ax_pred.axis("off")
-            if row_idx == 0:
-                ax_pred.set_title("PREDICTED (World Model)", fontsize=10, pad=4, fontweight='bold')
+            cax = fig.add_subplot(gs[c, col + 2])
+            cb = fig.colorbar(im, cax=cax)
+            cb.set_label(FIELD_UNITS[c], fontsize=7)
+            cb.ax.tick_params(labelsize=7)
 
-            # ERROR
-            ax_err = fig.add_subplot(gs[global_row, 2])
-            diff = s_pred[t, c, layer_idx] - s_true[t, c, layer_idx]
-            vmax_err = max(abs(diff.min()), abs(diff.max()))
-            im_err = ax_err.imshow(diff, vmin=-vmax_err, vmax=vmax_err, cmap="RdBu_r")
-            ax_err.axis("off")
-            if row_idx == 0:
-                ax_err.set_title("ERROR (Pred − True)", fontsize=10, pad=4, fontweight='bold')
-
-            # Colorbars - only on last field row
-            if c == n_fields - 1:
-                fig.colorbar(im_true, ax=[fig.add_subplot(gs[global_row, 0]),
-                                          fig.add_subplot(gs[global_row, 1])],
-                            orientation='vertical', fraction=0.04, pad=0.02,
-                            label=f"{name} value")
-                fig.colorbar(im_err, ax=ax_err,
-                            orientation='vertical', fraction=0.04, pad=0.02,
-                            label="Error")
-
-        # Field label on far left
-        ax_label = fig.add_subplot(gs[c*2 : c*2+2, 0])
-        ax_label.axis("off")
-        ax_label.text(-0.25, 0.5, name, transform=ax_label.transAxes,
-                     fontsize=11, fontweight='bold', ha='center', va='center', rotation=90)
-
-    fig.suptitle(f"One-Step Predictions vs CMG — {run_name} (Layer {layer_idx+1}/4)",
-                 fontsize=13, fontweight='bold', y=0.985)
-
-    plt.savefig(out_dir / f"predictions_{run_name}.png", dpi=120, bbox_inches="tight")
+    fig.suptitle(f"One-Step Predictions vs CMG — {run_name} "
+                 f"(Layer {LAYER_IDX + 1}/4)", fontsize=13, fontweight="bold")
+    fig.text(0.5, -0.01,
+             "Each prediction starts from the CMG state at the previous report "
+             "time (teacher forcing), so this figure does not show long-horizon "
+             "drift. Each year uses its own colour scale. Gas saturation is "
+             "clipped to [0, 1].",
+             ha="center", fontsize=8, style="italic")
+    plt.savefig(out_dir / f"predictions_{run_name}.png", dpi=130,
+                bbox_inches="tight")
     plt.close()
 
 
 def plot_rollout_comparison(results: dict, out_dir: Path, run_name: str):
-    """Plot autoregressive rollout — True vs Rollout at the SAME simulation years."""
+    """Autoregressive rollout vs CMG at the same simulation years."""
     s_rollout = results["s_rollout"]
-    true_traj = results["true_traj"]  # aligned by year: true_traj[t] is the state at year t
-    rollout_times = results.get("rollout_times_years", np.arange(len(s_rollout)))  # fallback to indices
-    rollout_len = min(len(s_rollout), 6)  # Show first 6 steps
+    true_roll = results.get("s_rollout_true", results["true_traj"])
+    rollout_times = results.get("rollout_times_years", np.arange(len(s_rollout)))
+    rollout_len = min(len(s_rollout), 6)
     n_fields = len(FIELD_NAMES)
 
-    layer_idx = 2  # middle layer of 4
-
-    # Compute global vmin/vmax per field
-    field_vmin = []
-    field_vmax = []
-    for c in range(n_fields):
-        all_true = true_traj[:rollout_len, c, layer_idx]
-        all_rollout = s_rollout[:rollout_len, c, layer_idx]
-        field_vmin.append(min(all_true.min(), all_rollout.min()))
-        field_vmax.append(max(all_true.max(), all_rollout.max()))
-
-    # Smaller figure
-    fig = plt.figure(figsize=(14, 12))
-    gs = fig.add_gridspec(n_fields * 2, rollout_len, hspace=0.1, wspace=0.03,
-                          left=0.05, right=0.95, top=0.94, bottom=0.03)
+    fig = plt.figure(figsize=(14, 10), constrained_layout=True)
+    gs = fig.add_gridspec(
+        n_fields * 2, rollout_len + 2,
+        width_ratios=[0.04] + [1] * rollout_len + [0.035],
+    )
 
     for c, name in enumerate(FIELD_NAMES):
-        vmin, vmax = field_vmin[c], field_vmax[c]
+        vmin = float(min(true_roll[:rollout_len, c].min(),
+                         s_rollout[:rollout_len, c].min()))
+        vmax = float(max(true_roll[:rollout_len, c].max(),
+                         s_rollout[:rollout_len, c].max()))
+        if vmax <= vmin:
+            vmax = vmin + 1e-12
+
+        ax_field = fig.add_subplot(gs[c * 2:c * 2 + 2, 0])
+        ax_field.axis("off")
+        ax_field.text(0.5, 0.5, name, transform=ax_field.transAxes,
+                      rotation=90, ha="center", va="center",
+                      fontsize=10, fontweight="bold")
 
         for t in range(rollout_len):
-            # Time label in years
-            time_label = f"Year {rollout_times[t]:.0f}" if t < len(rollout_times) else f"t={t}"
-
-            # TRUE row — true state at the SAME year as the rollout step
-            ax_true = fig.add_subplot(gs[c*2, t])
-            im = ax_true.imshow(true_traj[t, c, layer_idx], vmin=vmin, vmax=vmax, cmap="viridis")
-            ax_true.axis("off")
+            ax_true = fig.add_subplot(gs[c * 2, t + 1])
+            ax_true.imshow(true_roll[t, c, LAYER_IDX], vmin=vmin, vmax=vmax,
+                           cmap="viridis")
+            ax_true.set_xticks([])
+            ax_true.set_yticks([])
             if c == 0:
-                ax_true.set_title(time_label, fontsize=9, pad=3)
+                ax_true.set_title(f"Year {rollout_times[t]:.0f}",
+                                  fontsize=9, pad=4)
+            if t == 0:
+                ax_true.set_ylabel("TRUE", fontsize=9, fontweight="bold")
 
-            # ROLLOUT row
-            ax_rollout = fig.add_subplot(gs[c*2 + 1, t])
-            im = ax_rollout.imshow(s_rollout[t, c, layer_idx], vmin=vmin, vmax=vmax, cmap="viridis")
-            ax_rollout.axis("off")
+            ax_roll = fig.add_subplot(gs[c * 2 + 1, t + 1])
+            im = ax_roll.imshow(s_rollout[t, c, LAYER_IDX], vmin=vmin, vmax=vmax,
+                                cmap="viridis")
+            ax_roll.set_xticks([])
+            ax_roll.set_yticks([])
+            if t == 0:
+                ax_roll.set_ylabel("ROLLOUT", fontsize=9, fontweight="bold")
 
-        # Row labels on left (only first column)
-        ax_true_label = fig.add_subplot(gs[c*2, 0])
-        ax_true_label.axis("off")
-        ax_true_label.text(-0.2, 0.5, "TRUE", transform=ax_true_label.transAxes,
-                          fontsize=10, fontweight='bold', ha='center', va='center', rotation=90)
+        cax = fig.add_subplot(gs[c * 2:c * 2 + 2, rollout_len + 1])
+        cb = fig.colorbar(im, cax=cax)
+        cb.set_label(FIELD_UNITS[c], fontsize=7)
+        cb.ax.tick_params(labelsize=7)
 
-        ax_rollout_label = fig.add_subplot(gs[c*2 + 1, 0])
-        ax_rollout_label.axis("off")
-        ax_rollout_label.text(-0.2, 0.5, "ROLLOUT", transform=ax_rollout_label.transAxes,
-                             fontsize=10, fontweight='bold', ha='center', va='center', rotation=90)
-
-        # Field name on far left spanning both rows
-        ax_field = fig.add_subplot(gs[c*2 : c*2+2, 0])
-        ax_field.axis("off")
-        ax_field.text(-0.35, 0.5, name, transform=ax_field.transAxes,
-                     fontsize=10, fontweight='bold', ha='center', va='center', rotation=90)
-
-        # Colorbar on right for last field
-        if c == n_fields - 1:
-            fig.colorbar(im, ax=[fig.add_subplot(gs[c*2, -1]), fig.add_subplot(gs[c*2+1, -1])],
-                        orientation='vertical', fraction=0.025, pad=0.01, label=f"{name} value")
-
-    fig.suptitle(f"Autoregressive Rollout (6 steps) vs CMG — {run_name} (Layer {layer_idx+1}/4)",
-                 fontsize=12, fontweight='bold', y=0.985)
-
-    plt.savefig(out_dir / f"rollout_{run_name}.png", dpi=120, bbox_inches="tight")
+    fig.suptitle(f"Free Autoregressive Rollout (6 report steps) vs CMG — "
+                 f"{run_name} (Layer {LAYER_IDX + 1}/4)",
+                 fontsize=12, fontweight="bold")
+    fig.text(0.5, -0.01,
+             "Only the Year 0 state comes from CMG; every later state is the "
+             "model's own prediction fed back into the model. Gas saturation is "
+             "clipped to [0, 1].",
+             ha="center", fontsize=8, style="italic")
+    plt.savefig(out_dir / f"rollout_{run_name}.png", dpi=130, bbox_inches="tight")
     plt.close()
 
 
@@ -378,7 +395,7 @@ def evaluate_all_runs(model: WorldModel, scaler: FieldScaler, run_dir: Path,
         with torch.no_grad():
             s_pred, _, _ = model(s_t, a_t, dt)
 
-        pred_np = scaler.inverse_transform(s_pred.cpu().numpy())
+        pred_np = clip_physical(scaler.inverse_transform(s_pred.cpu().numpy()))
         true_np = scaler.inverse_transform(s_true.cpu().numpy())
 
         all_pred.append(pred_np)
@@ -392,120 +409,238 @@ def evaluate_all_runs(model: WorldModel, scaler: FieldScaler, run_dir: Path,
     return pooled, per_run
 
 
-def print_metrics_table(metrics: dict, title: str):
-    """Print a formatted metrics table to the console."""
+def print_metrics_table(metrics: dict, title: str,
+                        include_ratios: bool = True):
+    """Print a formatted metrics table to the console.
+
+    Set include_ratios=False for a single run: R² and NRMSE are ill-conditioned
+    when a field (typically pressure) is nearly constant within that run.
+    """
     print(f"\n=== {title} ===")
-    print(f"  {'Field':12s} {'RMSE':>12s} {'MAE':>12s} {'NRMSE':>9s} {'R2':>9s} {'RelL2':>9s}")
-    for name in FIELD_NAMES:
-        m = metrics[name]
-        print(f"  {name:12s} {m['RMSE']:>12.4g} {m['MAE']:>12.4g} "
-              f"{m['NRMSE']:>9.4f} {m['R2']:>9.4f} {m['RelL2']:>9.4f}")
+    if include_ratios:
+        print(f"  {'Field':12s} {'Unit':9s} {'RMSE':>12s} {'MAE':>12s} "
+              f"{'NRMSE':>9s} {'R2':>9s} {'RelL2':>9s}")
+        for name, unit in zip(FIELD_NAMES, FIELD_UNITS):
+            m = metrics[name]
+            print(f"  {name:12s} {unit:9s} {m['RMSE']:>12.4g} "
+                  f"{m['MAE']:>12.4g} {m['NRMSE']:>9.4f} "
+                  f"{m['R2']:>9.4f} {m['RelL2']:>9.4f}")
+    else:
+        print(f"  {'Field':12s} {'Unit':9s} {'RMSE':>12s} {'MAE':>12s} "
+              f"{'RelL2':>9s}")
+        for name, unit in zip(FIELD_NAMES, FIELD_UNITS):
+            m = metrics[name]
+            print(f"  {name:12s} {unit:9s} {m['RMSE']:>12.4g} "
+                  f"{m['MAE']:>12.4g} {m['RelL2']:>9.4f}")
 
 
-def plot_error_metrics(results: dict, out_dir: Path, run_name: str):
-    """Prediction error metrics — RMSE, MAE, NRMSE, R² per field (2x2 panels)."""
+def _format_value(value: float) -> str:
+    """Compact number formatting for figure annotations."""
+    if not np.isfinite(value):
+        return "n/a"
+    magnitude = abs(value)
+    if magnitude >= 100000:
+        return f"{value:.2e}"
+    if magnitude >= 1000:
+        return f"{value:,.0f}"
+    if magnitude >= 10:
+        return f"{value:.3g}"
+    if magnitude >= 0.1:
+        return f"{value:.3f}"
+    return f"{value:.2e}"
+
+
+def plot_error_metrics(results: dict, out_dir: Path, tag: str,
+                       pooled: bool = False, title: str | None = None):
+    """Error metrics per field.
+
+    Single-run mode shows RMSE, MAE and RelL2. R² and NRMSE are shown only for
+    pooled evaluation: within one run a nearly constant field (e.g. pressure)
+    has tiny variance, which makes those two ratios unstable and misleading.
+
+    RMSE and MAE panels use a log scale because the five fields have different
+    units and span several orders of magnitude.
+    """
     metrics = compute_metrics(results)
 
-    panels = [
-        ("RMSE",  "RMSE (physical units)",        "RMSE"),
-        ("MAE",   "MAE (physical units)",         "MAE"),
-        ("NRMSE", "NRMSE  (RMSE / field range)",  "NRMSE (normalized)"),
-        ("R2",    "R\u00b2  (variance explained)", "R\u00b2 (higher is better)"),
-    ]
+    if pooled:
+        panels = [
+            ("RMSE", "RMSE (log scale, field units)", "RMSE", "log"),
+            ("MAE", "MAE (log scale, field units)", "MAE", "log"),
+            ("NRMSE", "NRMSE (% of field range)", "NRMSE (lower is better)",
+             "linear"),
+            ("R2", "R\u00b2 (variance explained)", "R\u00b2 (higher is better)",
+             "linear"),
+        ]
+        fig, axes = plt.subplots(2, 2, figsize=(11, 8), constrained_layout=True)
+        ax_list = axes.ravel()
+    else:
+        panels = [
+            ("RMSE", "RMSE (log scale, field units)", "RMSE", "log"),
+            ("MAE", "MAE (log scale, field units)", "MAE", "log"),
+            ("RelL2", "Relative L2 error (%)", "RelL2", "linear"),
+        ]
+        fig, axes = plt.subplots(1, 3, figsize=(14, 4.8),
+                                 constrained_layout=True)
+        ax_list = axes
 
-    fig, axes = plt.subplots(2, 2, figsize=(11, 8), constrained_layout=True)
+    x = np.arange(len(FIELD_NAMES))
+    tick_labels = [f"{name}\n({unit})"
+                   for name, unit in zip(FIELD_NAMES, FIELD_UNITS)]
 
-    for ax, (key, ylabel, title) in zip(axes.ravel(), panels):
-        vals = [metrics[name][key] for name in FIELD_NAMES]
-        bars = ax.bar(FIELD_NAMES, vals, color="steelblue", edgecolor="black")
-        ax.set_ylabel(ylabel, fontsize=10)
-        ax.set_title(title, fontsize=11, pad=6)
-        ax.grid(True, axis="y", alpha=0.3)
-        ax.tick_params(axis="x", rotation=30, labelsize=9)
+    for ax, (key, ylabel, panel_title, scale) in zip(ax_list, panels):
+        vals = np.array([float(metrics[name][key]) for name in FIELD_NAMES])
+        if key in ("RelL2", "NRMSE"):
+            vals = 100.0 * vals
 
-        # Value labels on bars
-        span = max(vals) - min([v for v in vals if np.isfinite(v)] or [0])
-        for bar, v in zip(bars, vals):
-            if not np.isfinite(v):
-                continue
-            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.02 * span,
-                    f"{v:.3g}", ha="center", va="bottom", fontsize=8)
+        ax.set_title(panel_title, fontsize=11, pad=8)
+        ax.set_ylabel(ylabel, fontsize=9)
+        ax.set_xticks(x, tick_labels, fontsize=8)
+        ax.grid(True, axis="y", alpha=0.3, which="both")
 
-    fig.suptitle(f"Prediction Error Metrics (one-step, full trajectory) — {run_name}",
-                 fontsize=13, fontweight="bold", y=0.99)
+        if scale == "log":
+            positive = vals[np.isfinite(vals) & (vals > 0)]
+            floor = float(positive.min()) / 20.0 if positive.size else 1e-9
+            ax.vlines(x, floor, vals, color="steelblue", linewidth=1.2)
+            ax.plot(x, vals, "o", color="steelblue", markersize=8, zorder=3)
+            ax.set_yscale("log")
+            top = float(np.nanmax(vals))
+            ax.set_ylim(floor, top * 30.0)
+            for xi, value in zip(x, vals):
+                if np.isfinite(value):
+                    ax.annotate(_format_value(value), (xi, value),
+                                xytext=(0, 8), textcoords="offset points",
+                                ha="center", fontsize=8)
+        else:
+            bars = ax.bar(x, vals, color="steelblue", edgecolor="black",
+                          linewidth=0.6)
+            ax.axhline(0, color="black", linewidth=0.8)
+            finite = vals[np.isfinite(vals)]
+            if finite.size:
+                top = float(finite.max())
+                bottom = float(min(0.0, finite.min()))
+                ax.set_ylim(bottom - 0.08 * (top - bottom),
+                            top + 0.18 * (top - bottom))
+            for bar, value in zip(bars, vals):
+                if not np.isfinite(value):
+                    continue
+                if key == "R2":
+                    label = f"{value:.4f}"
+                elif key in ("RelL2", "NRMSE"):
+                    label = f"{value:.2f}%"
+                else:
+                    label = _format_value(value)
+                ax.annotate(label,
+                            xy=(bar.get_x() + bar.get_width() / 2, value),
+                            xytext=(0, 3),
+                            textcoords="offset points",
+                            ha="center", va="bottom", fontsize=8)
 
-    plt.savefig(out_dir / f"metrics_{run_name}.png", dpi=150, bbox_inches="tight")
+    fig.suptitle(title or f"One-Step Error Metrics — {tag}",
+                 fontsize=13, fontweight="bold")
+
+    note = ("Pooled over every held-out run in the test set (seed 999), "
+            "24 report times per run. R\u00b2 includes between-run variation."
+            if pooled else
+            "Teacher-forced one-step predictions. R\u00b2 and NRMSE are not "
+            "shown per run because a nearly constant field makes them unstable; "
+            "see the pooled test-set figure.")
+    fig.text(0.5, -0.03, note, ha="center", fontsize=8, style="italic")
+
+    plt.savefig(out_dir / f"metrics_{tag}.png", dpi=150, bbox_inches="tight")
     plt.close()
 
 
 def plot_time_series(results: dict, out_dir: Path, run_name: str):
-    """Spatial averages: CMG vs one-step predictions across the FULL simulation horizon."""
+    """Spatial averages: CMG vs one-step predictions across the full horizon."""
     s_pred = results["s_pred"]
     s_true = results["s_true"]
-    pred_times = results["pred_times_years"]  # years 1 ... ~3000 (every report time)
+    pred_times = results["pred_times_years"]
+    mask = pred_times > 0
+    years = pred_times[mask]
     n_fields = len(FIELD_NAMES)
 
-    true_means = s_true.mean(axis=(2, 3, 4))
-    pred_means = s_pred.mean(axis=(2, 3, 4))
+    true_means = s_true.mean(axis=(2, 3, 4))[mask]
+    pred_means = s_pred.mean(axis=(2, 3, 4))[mask]
 
-    fig, axes = plt.subplots(n_fields, 1, figsize=(9, 1.9 * n_fields), sharex=True,
+    fig, axes = plt.subplots(n_fields, 1, figsize=(9, 9.5), sharex=True,
                              constrained_layout=True)
     if n_fields == 1:
         axes = [axes]
 
     for c, name in enumerate(FIELD_NAMES):
         ax = axes[c]
-        ax.plot(pred_times, true_means[:, c], 'o-', label='CMG (True)', color='black',
+        ax.plot(years, true_means[:, c], 'o-', label='CMG (true)',
+                color='black', linewidth=1.5, markersize=4)
+        ax.plot(years, pred_means[:, c], 's--',
+                label='World Model (one-step)', color='#d62728',
                 linewidth=1.5, markersize=4)
-        ax.plot(pred_times, pred_means[:, c], 's--', label='World Model (one-step)',
-                color='#d62728', linewidth=1.5, markersize=4)
-        ax.set_ylabel(f"{name} (avg)", fontsize=9)
-        ax.set_title(f"{name}: Spatial Average", fontsize=10, pad=6)
-        ax.legend(fontsize=8, loc='upper right')
+        ax.set_ylabel(f"{name} mean ({FIELD_UNITS[c]})", fontsize=9)
         ax.grid(True, alpha=0.3, which='both')
         ax.tick_params(labelsize=8)
+        ax.set_xlim(years[0] * 0.8, years[-1] * 1.2)
 
     axes[-1].set_xlabel("Simulation Time (years, log scale)", fontsize=10)
     axes[-1].set_xscale('log')
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncol=2,
+               frameon=False, fontsize=9)
     fig.suptitle(f"Spatial Averages — Full Simulation Horizon — {run_name}",
-                 fontsize=11, fontweight='bold', y=0.99)
+                 fontsize=11, fontweight='bold')
 
-    plt.savefig(out_dir / f"timeseries_{run_name}.png", dpi=120, bbox_inches="tight")
+    plt.savefig(out_dir / f"timeseries_{run_name}.png", dpi=130,
+                bbox_inches="tight")
     plt.close()
 
 
 def plot_total_mass_evolution(results: dict, out_dir: Path, run_name: str):
-    """Total mineral mass: CMG vs one-step predictions across the FULL simulation horizon."""
+    """Cumulative mineral precipitation/dissolution: CMG vs one-step predictions.
+
+    CMG writes minerals as cumulative moles per cell relative to the initial
+    inventory. The grid sum is therefore a signed change, not an absolute mass:
+    positive = precipitation, negative = dissolution.
+    """
     s_pred = results["s_pred"]
     s_true = results["s_true"]
-    pred_times = results["pred_times_years"]  # years 1 ... ~3000 (every report time)
+    pred_times = results["pred_times_years"]
+    mask = pred_times > 0
+    years = pred_times[mask]
 
     mineral_names = ["Calcite", "Kaolinite", "Anorthite"]
     mineral_indices = [2, 3, 4]
 
-    fig, axes = plt.subplots(3, 1, figsize=(9, 6.5), sharex=True, constrained_layout=True)
+    fig, axes = plt.subplots(3, 1, figsize=(9, 7), sharex=True,
+                             constrained_layout=True)
 
     for idx, (name, c) in enumerate(zip(mineral_names, mineral_indices)):
         ax = axes[idx]
-        true_mass = s_true[:, c].sum(axis=(1, 2, 3))
-        pred_mass = s_pred[:, c].sum(axis=(1, 2, 3))
+        true_change = s_true[:, c].sum(axis=(1, 2, 3))[mask]
+        pred_change = s_pred[:, c].sum(axis=(1, 2, 3))[mask]
 
-        ax.plot(pred_times, true_mass, 'o-', label='CMG (True)', color='black',
+        ax.plot(years, true_change, 'o-', label='CMG (true)', color='black',
                 linewidth=1.5, markersize=4)
-        ax.plot(pred_times, pred_mass, 's--', label='World Model (one-step)',
-                color='#d62728', linewidth=1.5, markersize=4)
-        ax.set_ylabel(f"Total {name} Mass", fontsize=9)
-        ax.set_title(f"{name}: Total Mineral Mass in Domain", fontsize=10, pad=6)
-        ax.legend(fontsize=8, loc='upper right')
+        ax.plot(years, pred_change, 's--',
+                label='World Model (one-step)', color='#d62728',
+                linewidth=1.5, markersize=4)
+        ax.axhline(0.0, color="grey", linewidth=0.8)
+        ax.set_ylabel(f"{name} change (mol)", fontsize=9)
+        ax.set_title(f"{name}: precipitation (+) / dissolution (-)",
+                     fontsize=10, pad=6)
         ax.grid(True, alpha=0.3, which='both')
         ax.tick_params(labelsize=8)
+        ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
 
     axes[-1].set_xlabel("Simulation Time (years, log scale)", fontsize=10)
     axes[-1].set_xscale('log')
-    fig.suptitle(f"Mineral Mass Evolution (CO\u2082 Trapping) — Full Horizon — {run_name}",
-                 fontsize=11, fontweight='bold', y=0.99)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncol=2,
+               frameon=False, fontsize=9)
+    fig.suptitle(f"Cumulative Mineral Precipitation/Dissolution — "
+                 f"Full Horizon — {run_name}",
+                 fontsize=11, fontweight='bold')
 
-    plt.savefig(out_dir / f"mass_evolution_{run_name}.png", dpi=120, bbox_inches="tight")
+    plt.savefig(out_dir / f"mass_evolution_{run_name}.png", dpi=130,
+                bbox_inches="tight")
     plt.close()
 
 
@@ -545,7 +680,10 @@ def main():
         set_name = Path(args.run_dir).name
         print_metrics_table(metrics, f"Pooled Metrics (one-step, {set_name})")
 
-        plot_error_metrics(pooled, out_dir, set_name)
+        plot_error_metrics(
+            pooled, out_dir, set_name, pooled=True,
+            title=f"Pooled One-Step Error Metrics — {len(per_run)} held-out runs",
+        )
         print(f"\nPooled metrics figure saved: metrics_{set_name}.png")
         return 0
 
@@ -573,7 +711,14 @@ def main():
         print("  Latent space plot already exists, skipping")
 
     # Print summary
-    print_metrics_table(compute_metrics(results), "Evaluation Summary (one-step, full trajectory)")
+    print_metrics_table(
+        compute_metrics(results),
+        "Evaluation Summary (teacher-forced one-step)",
+        include_ratios=False,
+    )
+    print("  R2 and NRMSE are omitted for a single run: pressure is nearly "
+          "constant there,\n  so those ratios are unstable. Use the pooled "
+          "test-set table for R2/NRMSE.")
 
     print(f"\nFigures saved to {out_dir}")
     return 0

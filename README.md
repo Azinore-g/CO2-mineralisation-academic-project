@@ -4,7 +4,7 @@ A PyTorch-based world model surrogate for CMG GEM reservoir simulations with geo
 
 ## Overview
 
-This project builds a **learned simulator** that predicts the evolution of 3D reservoir state fields (pressure, gas saturation, mineral concentrations) given injection actions. It replaces expensive CMG GEM runs (~70s each) with a neural network that runs in milliseconds.
+This project builds a **learned simulator** that predicts the evolution of 3D reservoir state fields (pressure, gas saturation, cumulative mineral precipitation/dissolution) given injection actions. It replaces expensive CMG GEM runs (~70s each) with a neural network that runs in milliseconds.
 
 **Pipeline 1** → Generate training data by running CMG GEM with varied actions (Latin hypercube sampling)
 **Pipeline 2** → Train world model (Encoder → Transition → Decoder) on simulation outputs
@@ -14,12 +14,14 @@ This project builds a **learned simulator** that predicts the evolution of 3D re
 | Metric | Value |
 |--------|-------|
 | Training runs | 64 (g000–g063) |
-| Steps per run | 28 timesteps (subsampled) |
+| Steps per run | 28 report times (24 used in evaluation) |
 | Fields predicted | 5 (PRES, SG, Calcite, Kaolinite, Anorthite) |
 | Grid resolution | 4×9×9 (Z,Y,X) |
 | Model parameters | 1.4M |
 | Validation MSE | 0.025 (normalized) |
-| Inference speed | ~1000× faster than CMG |
+| Held-out test R² (one-step) | 0.984 – 0.9995 |
+| Held-out test NRMSE (one-step) | 0.5% – 3.6% |
+| Inference speed | ~0.2 s per 3000-year rollout (~350× faster than a ~70 s CMG run) |
 
 ## Architecture
 
@@ -101,16 +103,41 @@ The evaluation and test sets were generated with distinct seeds and were **never
 python scripts/evaluate_model.py --ckpt runs/worldmodel/checkpoints/geochem.pt --run-dir runs/eval_5000 --run-name g000
 
 # Outputs in figures/worldmodel/:
-#   predictions_g000.png   - One-step predictions vs ground truth (with error maps)
-#   rollout_g000.png       - 6-step autoregressive rollout vs true
-#   timeseries_g000.png    - Spatial averages over simulation years
-#   mass_evolution_g000.png - Total mineral mass (CO2 trapping) over years
-#   metrics_g000.png       - RMSE, MAE, NRMSE, R² per field
-#   latent_space_pca.png   - Latent space colored by injection rate
+#   predictions_g000.png    - one-step slices at Year 1 and Year 3000, with error labels
+#   rollout_g000.png        - early free rollout (6 report steps) vs CMG
+#   timeseries_g000.png     - spatial averages over Years 1-3000 (one-step)
+#   mass_evolution_g000.png - cumulative mineral precipitation/dissolution over years
+#   metrics_g000.png        - per-run RMSE, MAE and RelL2
+#   latent_space_pca.png    - latent space colored by injection rate
 
 # Pooled metrics over the entire held-out test set (seed 999)
 python scripts/evaluate_model.py --ckpt runs/worldmodel/checkpoints/geochem.pt --run-dir runs/test_5000 --all
 ```
+
+### What the Metrics Mean
+
+Two evaluations are reported, and they answer different questions:
+
+- **One-step (teacher-forced):** the model starts from the true CMG state at every report time and predicts the next report time. This measures the learned time step, not long-horizon drift.
+- **Free rollout:** only the Year 0 state comes from CMG; every later state is the model's own prediction fed back into the model. This is the realistic use case, but errors compound over 3000 years.
+
+Pooled one-step metrics on the 10 held-out test runs (seed 999):
+
+| Field | RMSE | MAE | NRMSE | R² |
+|-------|------|-----|-------|-----|
+| PRES (kPa) | 1,542 | 703 | 3.60% | 0.9863 |
+| SG (fraction) | 0.00647 | 0.00101 | 0.79% | 0.9845 |
+| Calcite (mol) | 1.76e5 | 6.15e4 | 0.50% | 0.9913 |
+| Kaolinite (mol) | 2.58e4 | 1.71e4 | 0.55% | 0.9995 |
+| Anorthite (mol) | 2.56e4 | 1.70e4 | 0.55% | 0.9995 |
+
+Pooled R² is high partly because it includes differences between runs (different pressure levels). Per-run one-step RelL2 is a better check of within-run skill: PRES 1.4-5.7%, SG 5.4-21%, Calcite 4.5-14%, Kaolinite/Anorthite 1.4-3.2%.
+
+Free rollout is harder. Across the same 10 runs, median NRMSE is 13.9% (PRES), 2.8% (SG), 3.3% (Calcite) and 1.7% (Kaolinite); pressure R² ranges from -19 to 0.96. The model is therefore a fast screening surrogate, not a replacement for a full CMG simulation over the whole 3000-year horizon.
+
+Gas saturation is clipped to its physical [0, 1] range in saved output and figures; the autoregressive dynamics use the raw model state, so the validated rollout behaviour is unchanged. Minerals are cumulative **moles per cell relative to the initial inventory** (positive = precipitation, negative = dissolution), not kg/m3.
+
+The full held-out report, including the per-run free-rollout audit and figure guide, is in [`docs/RESULTS.md`](docs/RESULTS.md).
 
 ### Predict a New Action
 ```bash
@@ -121,7 +148,7 @@ python scripts/predict_actions.py --stg 800000 --bhp 35000 --shutin 2018
 #   runs/predictions/<name>.npz                        - predicted 3000-year trajectory (CMG data format)
 #   figures/worldmodel/prediction_fields_<name>.png    - 2D field slices at selected years
 #   figures/worldmodel/prediction_timeseries_<name>.png - spatial averages, years 1-3000
-#   figures/worldmodel/prediction_mass_<name>.png      - total mineral mass, years 1-3000
+#   figures/worldmodel/prediction_mass_<name>.png      - cumulative mineral change, years 1-3000
 
 # Validate a free rollout against a held-out CMG run
 python scripts/predict_actions.py --stg 1018082 --bhp 35872 --shutin 2024 \
@@ -129,11 +156,11 @@ python scripts/predict_actions.py --stg 1018082 --bhp 35872 --shutin 2024 \
 
 # Extra outputs:
 #   comparison_timeseries_g004.png - CMG vs predicted spatial averages
-#   comparison_mass_g004.png       - CMG vs predicted mineral mass
+#   comparison_mass_g004.png       - CMG vs predicted cumulative mineral change
 #   comparison_fields_g004.png     - CMG vs predicted 2D slices
 ```
 
-Actions must stay inside the sampled envelope: STG 2.0e5-1.5e6 m3/day, BHP 15000-60000 kPa, shut-in 2010-2025. The rollout is **free** (predictions are fed back, no CMG data after year 0), so errors compound over the 3000-year horizon - the `--compare-with` option quantifies this. The one-step metrics above are not free-rollout metrics.
+Actions must stay inside the sampled envelope: STG 2.0e5-1.5e6 m3/day, BHP 15000-60000 kPa, shut-in 2010-2025. The rollout is **free** (predictions are fed back, no CMG data after year 0), so errors compound over the 3000-year horizon - the `--compare-with` option quantifies this. The one-step table above is not a free-rollout metric.
 
 #### Batch predictions from a CSV
 
@@ -143,8 +170,8 @@ python scripts/predict_actions.py --actions-csv examples/actions_example.csv
 
 # Outputs:
 #   runs/predictions/<name>.npz              - one trajectory per action
-#   figures/worldmodel/batch_mass_<csv>.png  - mineral mass curves, one line per action
-#   console table                            - final-year mineral mass per action
+#   figures/worldmodel/batch_mass_<csv>.png  - mineral-change curves, one line per action
+#   console table                            - final-year cumulative mineral change per action
 ```
 
 Invalid rows are skipped with the reason printed; valid rows still run. Auto-generated names are used when the `name` column is absent.
@@ -180,7 +207,7 @@ pytest tests/ -v
 ## Model Details
 
 ### Input/Output
-- **State**: 5 channels × 4×9×9 grid (PRES, SG, 3 minerals)
+- **State**: 5 channels × 4×9×9 grid (PRES, SG, 3 cumulative mineral changes)
 - **Action**: 3D vector [STG_rate, BHP, shutin_year] normalized to [-1, 1]
 - **Time step**: dt in 1000-year units
 
@@ -199,7 +226,7 @@ L_recon = MSE(dec(enc(s_t)), s_t) + MSE(dec(enc(s_next)), s_next)
 All random seeds fixed (1234). Manifest tracks every run with:
 - Action parameters (STG, BHP, shutin_year)
 - Wall time, exit code, errors
-- Final mineral masses
+- Final cumulative mineral changes
 
 ## Security Notes
 
