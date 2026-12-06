@@ -112,6 +112,29 @@ python scripts/evaluate_model.py --ckpt runs/worldmodel/checkpoints/geochem.pt -
 python scripts/evaluate_model.py --ckpt runs/worldmodel/checkpoints/geochem.pt --run-dir runs/test_5000 --all
 ```
 
+### Predict a New Action
+```bash
+# Give the model an action it has never simulated
+python scripts/predict_actions.py --stg 800000 --bhp 35000 --shutin 2018
+
+# Outputs:
+#   runs/predictions/<name>.npz                        - predicted 3000-year trajectory (CMG data format)
+#   figures/worldmodel/prediction_fields_<name>.png    - 2D field slices at selected years
+#   figures/worldmodel/prediction_timeseries_<name>.png - spatial averages, years 1-3000
+#   figures/worldmodel/prediction_mass_<name>.png      - total mineral mass, years 1-3000
+
+# Validate a free rollout against a held-out CMG run
+python scripts/predict_actions.py --stg 1018082 --bhp 35872 --shutin 2024 \
+    --compare-with runs/test_5000/g004.npz
+
+# Extra outputs:
+#   comparison_timeseries_g004.png - CMG vs predicted spatial averages
+#   comparison_mass_g004.png       - CMG vs predicted mineral mass
+#   comparison_fields_g004.png     - CMG vs predicted 2D slices
+```
+
+Actions must stay inside the sampled envelope: STG 2.0e5-1.5e6 m3/day, BHP 15000-60000 kPa, shut-in 2010-2025. The rollout is **free** (predictions are fed back, no CMG data after year 0), so errors compound over the 3000-year horizon - the `--compare-with` option quantifies this. The one-step metrics above are not free-rollout metrics.
+
 ### Run Tests
 ```bash
 pytest tests/ -v
@@ -131,7 +154,9 @@ pytest tests/ -v
 ├── scripts/             # Executable pipelines
 │   ├── generate_training_data.py
 │   ├── train_surrogate.py
-│   └── evaluate_model.py
+│   ├── evaluate_model.py
+│   ├── predict_actions.py
+│   └── verify_no_leakage.py
 ├── tests/               # Unit & integration tests
 ├── runs/                # Generated data & checkpoints (gitignored)
 ├── figures/             # Output visualizations (gitignored)
