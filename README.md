@@ -135,6 +135,20 @@ python scripts/predict_actions.py --stg 1018082 --bhp 35872 --shutin 2024 \
 
 Actions must stay inside the sampled envelope: STG 2.0e5-1.5e6 m3/day, BHP 15000-60000 kPa, shut-in 2010-2025. The rollout is **free** (predictions are fed back, no CMG data after year 0), so errors compound over the 3000-year horizon - the `--compare-with` option quantifies this. The one-step metrics above are not free-rollout metrics.
 
+#### Batch predictions from a CSV
+
+```bash
+# Columns: name (optional), stg, bhp, shutin
+python scripts/predict_actions.py --actions-csv examples/actions_example.csv
+
+# Outputs:
+#   runs/predictions/<name>.npz              - one trajectory per action
+#   figures/worldmodel/batch_mass_<csv>.png  - mineral mass curves, one line per action
+#   console table                            - final-year mineral mass per action
+```
+
+Invalid rows are skipped with the reason printed; valid rows still run. Auto-generated names are used when the `name` column is absent.
+
 ### Run Tests
 ```bash
 pytest tests/ -v

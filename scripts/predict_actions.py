@@ -15,6 +15,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 import time
@@ -49,12 +50,15 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="Predict the 3000-year reservoir response for one action."
     )
-    ap.add_argument("--stg", type=float, required=True,
+    ap.add_argument("--stg", type=float, default=None,
                     help="Injection rate (m3/day), valid 2.0e5 to 1.5e6")
-    ap.add_argument("--bhp", type=float, required=True,
+    ap.add_argument("--bhp", type=float, default=None,
                     help="Bottom-hole pressure limit (kPa), valid 15000 to 60000")
-    ap.add_argument("--shutin", type=int, required=True,
+    ap.add_argument("--shutin", type=int, default=None,
                     help="Shut-in year (calendar year), valid 2010 to 2025")
+    ap.add_argument("--actions-csv", default=None,
+                    help="CSV with columns stg,bhp,shutin (optional: name) "
+                         "to predict many actions at once")
     ap.add_argument("--ckpt", default="runs/worldmodel/checkpoints/geochem.pt",
                     help="Model checkpoint path")
     ap.add_argument("--scaler", default="runs/worldmodel/geochem_scaler.json",
@@ -126,6 +130,88 @@ def validate_action(action: np.ndarray) -> list[str]:
                 f"{ACTION_LO[i]:.6g} to {ACTION_HI[i]:.6g}"
             )
     return problems
+
+
+def build_action_name(action: np.ndarray) -> str:
+    """File-friendly name for an action."""
+    return (f"stg{action[0]:.0f}_bhp{action[1]:.0f}"
+            f"_shutin{int(action[2])}")
+
+
+def safe_name(text: str) -> str:
+    """Keep letters, digits, dash, underscore and dot; replace the rest."""
+    cleaned = "".join(c if c.isalnum() or c in "-_." else "_" for c in text.strip())
+    return cleaned or "action"
+
+
+def read_actions_csv(path: Path) -> tuple[list[dict], list[tuple[int, str]]]:
+    """Read a batch CSV.
+
+    Required columns: stg, bhp, shutin. Optional column: name.
+
+    Returns:
+        entries: [{"action": np.ndarray, "name": str | None}, ...]
+        skipped: [(line_number, reason), ...]
+    """
+    entries: list[dict] = []
+    skipped: list[tuple[int, str]] = []
+
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            raise ValueError("CSV has no header row")
+
+        cols = {name.strip().lower(): name for name in reader.fieldnames}
+        missing = [c for c in ("stg", "bhp", "shutin") if c not in cols]
+        if missing:
+            raise ValueError(f"CSV is missing required column(s): {', '.join(missing)}")
+
+        for line_no, row in enumerate(reader, start=2):
+            try:
+                action = np.array(
+                    [
+                        float(row[cols["stg"]]),
+                        float(row[cols["bhp"]]),
+                        float(row[cols["shutin"]]),
+                    ],
+                    dtype=np.float64,
+                )
+            except (TypeError, ValueError):
+                skipped.append((line_no, "stg/bhp/shutin must be numbers"))
+                continue
+
+            if action[2] != float(int(action[2])):
+                skipped.append((line_no, "shutin must be a whole year"))
+                continue
+
+            problems = validate_action(action)
+            if problems:
+                skipped.append((line_no, "; ".join(p.strip() for p in problems)))
+                continue
+
+            raw_name = row.get(cols.get("name", ""), "") if "name" in cols else ""
+            entries.append({
+                "action": action,
+                "name": safe_name(raw_name) if str(raw_name).strip() else None,
+            })
+
+    return entries, skipped
+
+
+def load_reference(reference: Path, max_steps: int) -> tuple[np.ndarray, np.ndarray]:
+    """Load the t=0 state and report times from a CMG run."""
+    if not reference.exists():
+        raise FileNotFoundError(f"Reference run not found: {reference}")
+
+    with np.load(reference) as ref:
+        ref_states = ref["states"][:]
+        times_days = ref["times"].astype(np.float64)
+
+    if max_steps:
+        _, idx = subsample(ref_states, max_steps)
+        times_days = times_days[idx]
+
+    return ref_states[0], times_days
 
 
 def predict_trajectory(
@@ -369,6 +455,39 @@ def plot_comparison_snapshots(pred: np.ndarray, true: np.ndarray,
     plt.close()
 
 
+def plot_batch_mass(trajectories: list[tuple[str, np.ndarray]],
+                    times_years: np.ndarray, out_dir: Path, tag: str):
+    """Total mineral mass for every action in a batch (one line per action)."""
+    mask = times_years > 0
+    years = times_years[mask]
+    cmap = plt.get_cmap("tab10" if len(trajectories) <= 10 else "tab20")
+
+    fig, axes = plt.subplots(3, 1, figsize=(10, 7), sharex=True,
+                             constrained_layout=True)
+    for i, (label, states) in enumerate(trajectories):
+        color = cmap(i % cmap.N)
+        mass = states.sum(axis=(2, 3, 4))[mask]
+        for ax, c in zip(axes, MINERAL_INDICES):
+            ax.plot(years, mass[:, c], "o-", color=color, linewidth=1.2,
+                    markersize=3, label=label)
+
+    for ax, field in zip(axes, MINERAL_NAMES):
+        ax.set_ylabel(f"Total {field} Mass", fontsize=9)
+        ax.set_title(f"{field}: Total Mineral Mass in Domain", fontsize=10, pad=5)
+        ax.grid(True, alpha=0.3, which="both")
+        ax.tick_params(labelsize=8)
+
+    axes[-1].set_xlabel("Simulation Time (years, log scale)", fontsize=10)
+    axes[-1].set_xscale("log")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="center left", bbox_to_anchor=(1.0, 0.5),
+               fontsize=8, title="Action")
+    fig.suptitle(f"Batch Predictions — Mineral Mass (CO2 Trapping) — {tag}",
+                 fontsize=11, fontweight="bold")
+    plt.savefig(out_dir / f"batch_mass_{tag}.png", dpi=130, bbox_inches="tight")
+    plt.close()
+
+
 def print_drift_table(pred: np.ndarray, true: np.ndarray,
                       times_years: np.ndarray):
     """NRMSE (%) at selected years - shows error growth with rollout length."""
@@ -392,8 +511,120 @@ def print_drift_table(pred: np.ndarray, true: np.ndarray,
         print(row)
 
 
+def run_batch(args: argparse.Namespace) -> int:
+    """Predict every action in a CSV, save each trajectory, plot one mass figure."""
+    csv_path = Path(args.actions_csv)
+    if not csv_path.exists():
+        print(f"Actions CSV not found: {csv_path}")
+        return 1
+
+    try:
+        entries, skipped = read_actions_csv(csv_path)
+    except ValueError as exc:
+        print(f"Could not read {csv_path}: {exc}")
+        return 1
+
+    for line_no, reason in skipped:
+        print(f"Skipping CSV row {line_no}: {reason}")
+
+    if not entries:
+        print("No valid actions in the CSV.")
+        return 1
+
+    device = get_device()
+    print(f"Device: {device}")
+
+    reference = Path(args.reference) if args.reference else default_reference()
+    try:
+        initial_state, times_days = load_reference(reference, args.max_steps)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+
+    times_years = times_days / 365.25
+    print(f"Reference: {reference} (t=0 state and report times)")
+    print(f"Horizon:   {times_years[0]:.0f} -> {times_years[-1]:.0f} years "
+          f"({len(times_years)} report times)")
+    print(f"Actions:   {len(entries)} valid" +
+          (f", {len(skipped)} skipped" if skipped else ""))
+
+    ckpt_path = Path(args.ckpt)
+    if not ckpt_path.exists():
+        print(f"Checkpoint not found: {ckpt_path}")
+        return 1
+
+    model, scaler = load_model(ckpt_path, Path(args.scaler), device)
+
+    save_dir = Path(args.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    trajectories: list[tuple[str, np.ndarray]] = []
+    summary: list[tuple[str, np.ndarray, np.ndarray]] = []
+    seen: set[str] = set()
+    t0 = time.perf_counter()
+
+    for i, entry in enumerate(entries, 1):
+        action = entry["action"]
+        name = entry["name"] or build_action_name(action)
+        if name in seen:
+            base = name
+            suffix = i
+            while name in seen:
+                name = f"{base}_{suffix}"
+                suffix += 1
+        seen.add(name)
+
+        pred = predict_trajectory(model, scaler, initial_state, times_days,
+                                  action, device)
+        np.savez(
+            save_dir / f"{name}.npz",
+            states=pred.astype(np.float32),
+            times=times_days,
+            action=action,
+        )
+        trajectories.append((name, pred))
+        totals = pred[-1, MINERAL_INDICES].sum(axis=(1, 2, 3))
+        summary.append((name, action, totals))
+        print(f"[{i}/{len(entries)}] {name}")
+
+    elapsed = time.perf_counter() - t0
+    tag = safe_name(csv_path.stem)
+    plot_batch_mass(trajectories, times_years, out_dir, tag)
+
+    print(f"\n{len(entries)} trajectories saved to {save_dir} in {elapsed:.1f}s")
+    print(f"Batch figure saved: {out_dir / f'batch_mass_{tag}.png'}")
+
+    print("\n=== Batch summary (total mass at final year) ===")
+    print(f"  {'Name':34s} {'STG':>10s} {'BHP':>9s} {'Shut-in':>8s} "
+          f"{'Calcite':>12s} {'Kaolinite':>12s} {'Anorthite':>12s}")
+    for name, action, totals in summary:
+        print(f"  {name[:34]:34s} {action[0]:>10.3g} {action[1]:>9.0f} "
+              f"{action[2]:>8.0f} {totals[0]:>12.3e} {totals[1]:>12.3e} "
+              f"{totals[2]:>12.3e}")
+
+    print("\nNote: these are free autoregressive rollouts - predictions are fed back")
+    print("into the model, so errors compound over the 3000-year horizon.")
+    return 0
+
+
 def main() -> int:
     args = parse_args()
+
+    if args.actions_csv:
+        if args.name:
+            print("--name is not used with --actions-csv; name actions in the CSV instead.")
+            return 1
+        if args.compare_with:
+            print("--compare-with is not supported with --actions-csv.")
+            return 1
+        return run_batch(args)
+
+    if args.stg is None or args.bhp is None or args.shutin is None:
+        print("Provide --stg, --bhp and --shutin, or use --actions-csv for batches.")
+        return 1
+
     action = np.array([args.stg, args.bhp, float(args.shutin)], dtype=np.float64)
 
     problems = validate_action(action)
@@ -410,19 +641,12 @@ def main() -> int:
     print(f"Device: {device}")
 
     reference = Path(args.reference) if args.reference else default_reference()
-    if not reference.exists():
-        print(f"Reference run not found: {reference}")
+    try:
+        initial_state, times_days = load_reference(reference, args.max_steps)
+    except FileNotFoundError as exc:
+        print(exc)
         return 1
 
-    with np.load(reference) as ref:
-        ref_states = ref["states"][:]
-        times_days = ref["times"].astype(np.float64)
-
-    if args.max_steps:
-        _, idx = subsample(ref_states, args.max_steps)
-        times_days = times_days[idx]
-
-    initial_state = ref_states[0]
     times_years = times_days / 365.25
 
     if args.name:
@@ -430,8 +654,7 @@ def main() -> int:
     elif args.compare_with:
         name = f"pred_vs_{Path(args.compare_with).stem}"
     else:
-        name = (f"stg{action[0]:.0f}_bhp{action[1]:.0f}"
-                f"_shutin{int(action[2])}")
+        name = build_action_name(action)
 
     print(f"Action:    {action_label(action)}")
     print(f"Reference: {reference} (t=0 state and report times)")

@@ -1,0 +1,4 @@
+name,stg,bhp,shutin
+low_rate,400000,25000,2012
+mid_rate,800000,35000,2018
+high_rate,1300000,55000,2022
