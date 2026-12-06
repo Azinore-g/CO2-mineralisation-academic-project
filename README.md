@@ -85,16 +85,31 @@ python scripts/train_surrogate.py --run-dir runs/geo_5000 --epochs 50
 #   runs/worldmodel/geochem_scaler.json      - Normalization params
 ```
 
+### Datasets
+
+| Directory | Seed | Runs | Role |
+|-----------|------|------|------|
+| `runs/train_data_5000/` | (unrecorded) | 64 | Training + validation (model selection) |
+| `runs/eval_5000/` | `123` | 8 | Held out — source for evaluation figures |
+| `runs/test_5000/` | `999` | 10 | Held out — final test metrics |
+
+The evaluation and test sets were generated with distinct seeds and were **never seen during training**, so all reported figures and metrics reflect generalization, not memorization.
+
 ### Evaluate & Visualize
 ```bash
-# Generate prediction figures
-python scripts/evaluate_model.py --ckpt runs/worldmodel/checkpoints/geochem.pt --run-dir runs/train_data_5000 --run-name g000
+# Per-run figures from the held-out evaluation set (seed 123)
+python scripts/evaluate_model.py --ckpt runs/worldmodel/checkpoints/geochem.pt --run-dir runs/eval_5000 --run-name g000
 
 # Outputs in figures/worldmodel/:
-#   predictions_g000.png   - One-step predictions vs ground truth
-#   rollout_g000.png       - 10-step autoregressive rollout
-#   latent_space_pca.png   - Latent space colored by injection rate
+#   predictions_g000.png   - One-step predictions vs ground truth (with error maps)
+#   rollout_g000.png       - 6-step autoregressive rollout vs true
+#   timeseries_g000.png    - Spatial averages over simulation years
+#   mass_evolution_g000.png - Total mineral mass (CO2 trapping) over years
 #   metrics_g000.png       - RMSE, MAE, NRMSE, R² per field
+#   latent_space_pca.png   - Latent space colored by injection rate
+
+# Pooled metrics over the entire held-out test set (seed 999)
+python scripts/evaluate_model.py --ckpt runs/worldmodel/checkpoints/geochem.pt --run-dir runs/test_5000 --all
 ```
 
 ### Run Tests

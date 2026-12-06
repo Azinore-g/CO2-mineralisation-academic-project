@@ -286,10 +286,12 @@ class DeckBuilder:
 
     # output
     def write(self, out_path: Path, project_root: Path | None = None) -> Path:
-        """Write modified deck to file."""
+        """Write modified deck to file.
+
+        If project_root is given, refuse to write outside it (path-traversal guard).
+        """
         out_path = Path(out_path).resolve()
-        # Security: prevent path traversal outside project
-        if project_root:
+        if project_root is not None:
             project_root = Path(project_root).resolve()
             if not out_path.is_relative_to(project_root):
                 raise ValueError(f"Output path escapes project directory: {out_path}")
@@ -310,6 +312,7 @@ def make_deck(
     frequent_sr3: bool = True,
     schedule_years: Optional[list[int]] = None,
     custom_specs: Optional[list[ParamSpec]] = None,
+    project_root: Optional[Path] = None,
 ) -> Path:
     """One-shot deck generation from template to output file.
 
@@ -322,6 +325,7 @@ def make_deck(
     frequent_sr3: If True, enable *WSRF *GRID *TIME
     schedule_years: If provided, replace entire schedule with these years
     custom_specs: Additional ParamSpec objects for non-standard keywords
+    project_root: If given, output must stay inside this directory (safety)
 
     Returns
     -------
@@ -335,6 +339,4 @@ def make_deck(
         builder.set_shutin_year(shutin_year)
     if schedule_years is not None:
         builder.set_schedule(schedule_years, shutin_year)
-    # Use template's parent as project root for safety
-    project_root = Path(template).resolve().parent
     return builder.write(Path(out_path), project_root=project_root)

@@ -338,6 +338,70 @@ def compute_metrics(results: dict) -> dict:
     return metrics
 
 
+def evaluate_all_runs(model: WorldModel, scaler: FieldScaler, run_dir: Path,
+                      device: torch.device, max_steps: int = 24):
+    """One-step predictions pooled over ALL runs in a directory.
+
+    Used for held-out evaluation (e.g., a test set the model never saw).
+
+    Returns:
+        pooled: {"s_pred", "s_true"} arrays over every transition of every run
+        per_run: {run_name: {field: RMSE}} per-run one-step RMSE
+    """
+    from worldmodel.data.loader import norm_action, subsample
+
+    npz_files = sorted(run_dir.glob("g*.npz"))
+    if not npz_files:
+        raise FileNotFoundError(f"No g*.npz files found in {run_dir}")
+
+    all_pred, all_true = [], []
+    per_run: dict[str, dict] = {}
+
+    for npz_path in npz_files:
+        data = np.load(npz_path)
+        states, idx = subsample(data["states"], max_steps)
+        times = data["times"][idx]
+        action = norm_action(data["action"])
+
+        S_t, S_next = states[:-1], states[1:]
+        dts = (times[1:] - times[:-1]) / 365.25 / 1000.0
+        A_t = np.repeat(action[None, :], len(S_t), axis=0)
+
+        S_t_n = scaler.transform(S_t.astype(np.float32)).astype(np.float32)
+        S_next_n = scaler.transform(S_next.astype(np.float32)).astype(np.float32)
+
+        s_t = torch.from_numpy(S_t_n).to(device)
+        a_t = torch.from_numpy(A_t.astype(np.float32)).to(device)
+        dt = torch.from_numpy(dts.astype(np.float32)).to(device).unsqueeze(-1)
+        s_true = torch.from_numpy(S_next_n).to(device)
+
+        with torch.no_grad():
+            s_pred, _, _ = model(s_t, a_t, dt)
+
+        pred_np = scaler.inverse_transform(s_pred.cpu().numpy())
+        true_np = scaler.inverse_transform(s_true.cpu().numpy())
+
+        all_pred.append(pred_np)
+        all_true.append(true_np)
+        per_run[npz_path.stem] = {
+            name: float(np.sqrt(np.mean((pred_np[:, c] - true_np[:, c]) ** 2)))
+            for c, name in enumerate(FIELD_NAMES)
+        }
+
+    pooled = {"s_pred": np.concatenate(all_pred), "s_true": np.concatenate(all_true)}
+    return pooled, per_run
+
+
+def print_metrics_table(metrics: dict, title: str):
+    """Print a formatted metrics table to the console."""
+    print(f"\n=== {title} ===")
+    print(f"  {'Field':12s} {'RMSE':>12s} {'MAE':>12s} {'NRMSE':>9s} {'R2':>9s} {'RelL2':>9s}")
+    for name in FIELD_NAMES:
+        m = metrics[name]
+        print(f"  {name:12s} {m['RMSE']:>12.4g} {m['MAE']:>12.4g} "
+              f"{m['NRMSE']:>9.4f} {m['R2']:>9.4f} {m['RelL2']:>9.4f}")
+
+
 def plot_error_metrics(results: dict, out_dir: Path, run_name: str):
     """Prediction error metrics — RMSE, MAE, NRMSE, R² per field (2x2 panels)."""
     metrics = compute_metrics(results)
@@ -455,6 +519,8 @@ def main():
     ap.add_argument("--out-dir", default="figures/worldmodel", help="Output directory for figures")
     ap.add_argument("--run-name", default="g000", help="Specific run to visualize")
     ap.add_argument("--max-steps", type=int, default=24, help="Max timesteps to evaluate")
+    ap.add_argument("--all", action="store_true",
+                    help="Pooled metrics over ALL runs in --run-dir (for held-out test sets)")
     args = ap.parse_args()
 
     device = get_device()
@@ -468,7 +534,25 @@ def main():
     model, scaler = load_model(Path(args.ckpt), device)
     print("Model loaded.")
 
-    # Evaluate on specific run
+    # ---- Pooled mode: held-out metrics over every run in --run-dir ----
+    if args.all:
+        print(f"Pooled evaluation over all runs in {args.run_dir}...")
+        pooled, per_run = evaluate_all_runs(model, scaler, Path(args.run_dir), device, args.max_steps)
+
+        print(f"\n=== Per-run one-step RMSE ({len(per_run)} runs) ===")
+        print(f"  {'Run':8s} " + " ".join(f"{n:>11s}" for n in FIELD_NAMES))
+        for run, rmse in per_run.items():
+            print(f"  {run:8s} " + " ".join(f"{rmse[n]:>11.4g}" for n in FIELD_NAMES))
+
+        metrics = compute_metrics(pooled)
+        set_name = Path(args.run_dir).name
+        print_metrics_table(metrics, f"Pooled Metrics (one-step, {set_name})")
+
+        plot_error_metrics(pooled, out_dir, set_name)
+        print(f"\nPooled metrics figure saved: metrics_{set_name}.png")
+        return 0
+
+    # ---- Single-run mode: figures + metrics for one trajectory ----
     test_npz = Path(args.run_dir) / f"{args.run_name}.npz"
     if not test_npz.exists():
         print(f"NPZ file not found: {test_npz}")
@@ -492,13 +576,7 @@ def main():
         print("  Latent space plot already exists, skipping")
 
     # Print summary
-    metrics = compute_metrics(results)
-    print("\n=== Evaluation Summary (one-step, full trajectory) ===")
-    print(f"  {'Field':12s} {'RMSE':>12s} {'MAE':>12s} {'NRMSE':>9s} {'R2':>9s} {'RelL2':>9s}")
-    for name in FIELD_NAMES:
-        m = metrics[name]
-        print(f"  {name:12s} {m['RMSE']:>12.4g} {m['MAE']:>12.4g} "
-              f"{m['NRMSE']:>9.4f} {m['R2']:>9.4f} {m['RelL2']:>9.4f}")
+    print_metrics_table(compute_metrics(results), "Evaluation Summary (one-step, full trajectory)")
 
     print(f"\nFigures saved to {out_dir}")
     return 0

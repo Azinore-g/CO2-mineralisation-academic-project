@@ -136,6 +136,7 @@ def main() -> int:
             shutin_year=int(shutin),
             frequent_sr3=True,
             schedule_years=schedule,
+            project_root=PROJECT_ROOT,
         )
 
         print(f"[run ] {name} stg={stg:.3g} bhp={bhp:.0f} shutin={shutin}")
