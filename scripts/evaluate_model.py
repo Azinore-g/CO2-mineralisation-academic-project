@@ -439,74 +439,71 @@ def plot_error_metrics(results: dict, out_dir: Path, run_name: str):
 
 
 def plot_time_series(results: dict, out_dir: Path, run_name: str):
-    """Plot time evolution of spatial averages for True vs Rollout with years."""
-    s_rollout = results["s_rollout"]
-    true_traj = results["true_traj"]  # aligned by year
-    rollout_times = results.get("rollout_times_years", np.arange(len(s_rollout)))
+    """Spatial averages: CMG vs one-step predictions across the FULL simulation horizon."""
+    s_pred = results["s_pred"]
+    s_true = results["s_true"]
+    pred_times = results["pred_times_years"]  # years 1 ... ~3000 (every report time)
     n_fields = len(FIELD_NAMES)
-    rollout_len = min(len(s_rollout), 10)
 
-    # Both lines sampled at the SAME years (t0 ... t_rollout_len-1)
-    true_means = true_traj[:rollout_len].mean(axis=(2, 3, 4))
-    rollout_means = s_rollout[:rollout_len].mean(axis=(2, 3, 4))
+    true_means = s_true.mean(axis=(2, 3, 4))
+    pred_means = s_pred.mean(axis=(2, 3, 4))
 
-    fig, axes = plt.subplots(n_fields, 1, figsize=(8, 1.8 * n_fields), sharex=True,
+    fig, axes = plt.subplots(n_fields, 1, figsize=(9, 1.9 * n_fields), sharex=True,
                              constrained_layout=True)
     if n_fields == 1:
         axes = [axes]
 
-    time_years = rollout_times[:rollout_len]
-
     for c, name in enumerate(FIELD_NAMES):
         ax = axes[c]
-        ax.plot(time_years, true_means[:, c], 'o-', label='CMG True', color='black',
+        ax.plot(pred_times, true_means[:, c], 'o-', label='CMG (True)', color='black',
                 linewidth=1.5, markersize=4)
-        ax.plot(time_years, rollout_means[:, c], 's--', label='World Model Rollout',
+        ax.plot(pred_times, pred_means[:, c], 's--', label='World Model (one-step)',
                 color='#d62728', linewidth=1.5, markersize=4)
         ax.set_ylabel(f"{name} (avg)", fontsize=9)
         ax.set_title(f"{name}: Spatial Average", fontsize=10, pad=6)
         ax.legend(fontsize=8, loc='upper right')
-        ax.grid(True, alpha=0.3)
+        ax.grid(True, alpha=0.3, which='both')
         ax.tick_params(labelsize=8)
 
-    axes[-1].set_xlabel("Simulation Time (years)", fontsize=10)
-    fig.suptitle(f"Spatial Averages Over Time — {run_name}", fontsize=11, fontweight='bold', y=0.99)
+    axes[-1].set_xlabel("Simulation Time (years, log scale)", fontsize=10)
+    axes[-1].set_xscale('log')
+    fig.suptitle(f"Spatial Averages — Full Simulation Horizon — {run_name}",
+                 fontsize=11, fontweight='bold', y=0.99)
 
     plt.savefig(out_dir / f"timeseries_{run_name}.png", dpi=120, bbox_inches="tight")
     plt.close()
 
 
 def plot_total_mass_evolution(results: dict, out_dir: Path, run_name: str):
-    """Plot total mineral mass evolution (sum over all cells) with years."""
-    s_rollout = results["s_rollout"]
-    true_traj = results["true_traj"]  # aligned by year
-    rollout_times = results.get("rollout_times_years", np.arange(len(s_rollout)))
-    rollout_len = min(len(s_rollout), 10)
+    """Total mineral mass: CMG vs one-step predictions across the FULL simulation horizon."""
+    s_pred = results["s_pred"]
+    s_true = results["s_true"]
+    pred_times = results["pred_times_years"]  # years 1 ... ~3000 (every report time)
 
     mineral_names = ["Calcite", "Kaolinite", "Anorthite"]
     mineral_indices = [2, 3, 4]
 
-    fig, axes = plt.subplots(3, 1, figsize=(8, 6), sharex=True, constrained_layout=True)
-
-    time_years = rollout_times[:rollout_len]
+    fig, axes = plt.subplots(3, 1, figsize=(9, 6.5), sharex=True, constrained_layout=True)
 
     for idx, (name, c) in enumerate(zip(mineral_names, mineral_indices)):
         ax = axes[idx]
-        true_mass = true_traj[:rollout_len, c].sum(axis=(1, 2, 3))
-        rollout_mass = s_rollout[:rollout_len, c].sum(axis=(1, 2, 3))
+        true_mass = s_true[:, c].sum(axis=(1, 2, 3))
+        pred_mass = s_pred[:, c].sum(axis=(1, 2, 3))
 
-        ax.plot(time_years, true_mass, 'o-', label='CMG True', color='black',
+        ax.plot(pred_times, true_mass, 'o-', label='CMG (True)', color='black',
                 linewidth=1.5, markersize=4)
-        ax.plot(time_years, rollout_mass, 's--', label='World Model Rollout',
+        ax.plot(pred_times, pred_mass, 's--', label='World Model (one-step)',
                 color='#d62728', linewidth=1.5, markersize=4)
         ax.set_ylabel(f"Total {name} Mass", fontsize=9)
-        ax.set_title(f"{name}: Total Mineral Mass", fontsize=10, pad=6)
+        ax.set_title(f"{name}: Total Mineral Mass in Domain", fontsize=10, pad=6)
         ax.legend(fontsize=8, loc='upper right')
-        ax.grid(True, alpha=0.3)
+        ax.grid(True, alpha=0.3, which='both')
         ax.tick_params(labelsize=8)
 
-    axes[-1].set_xlabel("Simulation Time (years)", fontsize=10)
-    fig.suptitle(f"Mineral Mass Evolution — {run_name}", fontsize=11, fontweight='bold', y=0.99)
+    axes[-1].set_xlabel("Simulation Time (years, log scale)", fontsize=10)
+    axes[-1].set_xscale('log')
+    fig.suptitle(f"Mineral Mass Evolution (CO\u2082 Trapping) — Full Horizon — {run_name}",
+                 fontsize=11, fontweight='bold', y=0.99)
 
     plt.savefig(out_dir / f"mass_evolution_{run_name}.png", dpi=120, bbox_inches="tight")
     plt.close()
